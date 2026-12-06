@@ -159,44 +159,65 @@ def inspect_autostart_files():
     return results
 
 
+BROWSER_DESKTOP_TARGETS = (
+    ("Chrome", "chrome-flags.conf", "google-chrome.desktop"),
+    ("Chromium", "chromium-flags.conf", "chromium.desktop"),
+    ("Brave", "brave-flags.conf", "brave-browser.desktop"),
+)
+
+
+def read_flags_ozone_platform(flags_file):
+    """Return --ozone-platform value from a *-flags.conf file, or None."""
+    if not flags_file.is_file():
+        return None
+    val = None
+    for line in flags_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = re.search(r"--ozone-platform(?:=|\s+)(\S+)", s)
+        if m:
+            val = m.group(1)
+    return val
+
+
 def inspect_chrome_flags_and_desktop():
-    """Check for --ozone-platform conflicts and misplaced MimeType= keys."""
+    """Check for --ozone-platform conflicts across all Exec= lines and misplaced MimeType= keys."""
     issues = []
-    flags_file = Path.home() / ".config" / "chrome-flags.conf"
-    desktop_file = Path.home() / ".local" / "share" / "applications" / "google-chrome.desktop"
+    cfg_dir = Path.home() / ".config"
+    app_dir = Path.home() / ".local" / "share" / "applications"
+    autostart_dir = cfg_dir / "autostart"
 
-    flags_ozone = None
-    if flags_file.is_file():
-        for line in flags_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            s = line.strip()
-            if s.startswith("#") or not s:
+    for browser_name, flags_name, desktop_name in BROWSER_DESKTOP_TARGETS:
+        flags_file = cfg_dir / flags_name
+        flags_ozone = read_flags_ozone_platform(flags_file)
+
+        for desktop_file in (app_dir / desktop_name, autostart_dir / desktop_name):
+            if not desktop_file.is_file():
                 continue
-            m = re.search(r"--ozone-platform(?:=|\s+)(\S+)", s)
-            if m:
-                flags_ozone = m.group(1)
+            lines = desktop_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            section = None
+            exec_ozones = []
+            for idx, line in enumerate(lines, 1):
+                stripped = line.strip()
+                if stripped.startswith("[") and stripped.endswith("]"):
+                    section = stripped[1:-1]
+                    continue
+                if stripped.startswith("Exec="):
+                    m = re.search(r"--ozone-platform(?:=|\s+)(\S+)", stripped)
+                    if m:
+                        exec_ozones.append((idx, section or "root", m.group(1)))
+                elif section != "Desktop Entry" and stripped.startswith("MimeType="):
+                    issues.append(
+                        f"{desktop_file}: misplaced MimeType= in [{section}] (line {idx})"
+                    )
 
-    desktop_ozone = None
-    if desktop_file.is_file():
-        lines = desktop_file.read_text(encoding="utf-8", errors="replace").splitlines()
-        section = None
-        for idx, line in enumerate(lines, 1):
-            stripped = line.strip()
-            if stripped.startswith("[") and stripped.endswith("]"):
-                section = stripped[1:-1]
-                continue
-            if section == "Desktop Entry" and stripped.startswith("Exec="):
-                m = re.search(r"--ozone-platform(?:=|\s+)(\S+)", stripped)
-                if m:
-                    desktop_ozone = m.group(1)
-            elif section != "Desktop Entry" and stripped.startswith("MimeType="):
-                issues.append(
-                    f"{desktop_file}: misplaced MimeType= in [{section}] (line {idx})"
-                )
-
-    if flags_ozone and desktop_ozone and flags_ozone != desktop_ozone:
-        issues.append(
-            f"Conflicting Chrome ozone platform: {flags_file} sets '{flags_ozone}' while {desktop_file} sets '{desktop_ozone}'"
-        )
+            for idx, sec, d_ozone in exec_ozones:
+                if flags_ozone and d_ozone != flags_ozone:
+                    issues.append(
+                        f"Conflicting {browser_name} ozone platform: {flags_file} sets '{flags_ozone}' "
+                        f"while {desktop_file} [{sec}] line {idx} overrides with '{d_ozone}'"
+                    )
     return issues
 
 
@@ -268,9 +289,10 @@ def cmd_status(_args):
 
     chrome_issues = inspect_chrome_flags_and_desktop()
     if chrome_issues:
-        print("\n=== Chrome Desktop/Flags Warnings ===")
+        print("\n=== Browser Desktop/Flags Warnings ===")
         for issue in chrome_issues:
             print(f"- WARN: {issue}")
+        print("WARN: Run 'gnome-keyring-doctor fix-chrome-desktop --apply' to clean up .desktop overrides.")
 
     return 0
 
@@ -624,6 +646,140 @@ def cmd_backup_sessions(args):
     return 0
 
 
+def rewrite_exec_ozone(line, mode):
+    """Rewrite or strip --ozone-platform flags on an Exec= line while preserving formatting."""
+    newline = "\n" if line.endswith("\n") else ""
+    body = line[:-1] if newline else line
+    if not body.startswith("Exec="):
+        return line
+    cmd_val = body[len("Exec="):]
+    cleaned = re.sub(r"(?:^|\s)--ozone-platform(?:=|\s+)\S+", " ", cmd_val)
+    cleaned = re.sub(r" {2,}", " ", cleaned).strip()
+    if mode != "strip":
+        flag = f"--ozone-platform={mode}"
+        tokens = cleaned.split(" ")
+        field_idx = next((i for i, tok in enumerate(tokens) if tok in ("%U", "%u", "%F", "%f")), None)
+        if field_idx is not None:
+            tokens.insert(field_idx, flag)
+        else:
+            tokens.append(flag)
+        cleaned = " ".join(tokens)
+    return f"Exec={cleaned}{newline}"
+
+
+def transform_desktop_file(text, mode):
+    """Strip/normalize --ozone-platform on all Exec= lines and relocate misplaced MimeType= lines."""
+    lines = text.splitlines(keepends=True)
+    section = None
+    has_entry_mime = False
+    misplaced_mimes = []
+    out_lines = []
+    changes = []
+
+    for idx, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1]
+            out_lines.append(line)
+            continue
+
+        if stripped.startswith("MimeType="):
+            if section == "Desktop Entry":
+                has_entry_mime = True
+                out_lines.append(line)
+            else:
+                misplaced_mimes.append(line if line.endswith("\n") else line + "\n")
+                changes.append(f"relocated misplaced MimeType= from [{section}] (line {idx})")
+            continue
+
+        if stripped.startswith("Exec="):
+            new_line = rewrite_exec_ozone(line, mode)
+            if new_line != line:
+                changes.append(f"[{section}] line {idx}: {line.strip()} -> {new_line.strip()}")
+            out_lines.append(new_line)
+            continue
+
+        out_lines.append(line)
+
+    if misplaced_mimes and not has_entry_mime:
+        in_entry = False
+        actions_idx = None
+        entry_end_idx = None
+        for idx, line in enumerate(out_lines):
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                if in_entry and entry_end_idx is None:
+                    entry_end_idx = idx
+                in_entry = stripped == "[Desktop Entry]"
+                continue
+            if in_entry and stripped.startswith("Actions="):
+                actions_idx = idx
+                break
+        insert_at = actions_idx if actions_idx is not None else (entry_end_idx if entry_end_idx is not None else len(out_lines))
+        out_lines.insert(insert_at, misplaced_mimes[0])
+
+    return "".join(out_lines), changes
+
+
+def cmd_fix_chrome_desktop(args):
+    """Strip or normalize --ozone-platform overrides and misplaced MimeType= in user .desktop files."""
+    cfg_dir = Path.home() / ".config"
+    app_dir = Path.home() / ".local" / "share" / "applications"
+    autostart_dir = cfg_dir / "autostart"
+
+    targets = []
+    for idx, (browser_name, flags_name, desktop_name) in enumerate(BROWSER_DESKTOP_TARGETS):
+        if idx > 0 and not args.all_browsers and not (cfg_dir / flags_name).is_file():
+            continue
+        for parent_tag, dfile in (("applications", app_dir / desktop_name), ("autostart", autostart_dir / desktop_name)):
+            if dfile.is_file():
+                targets.append((browser_name, parent_tag, dfile))
+
+    if not targets:
+        print("No matching user .desktop launcher files found.")
+        return 0
+
+    backup_root = None
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    modified_apps_dir = False
+    total_changed = 0
+
+    for browser_name, parent_tag, dfile in targets:
+        orig = dfile.read_text(encoding="utf-8", errors="replace")
+        updated, changes = transform_desktop_file(orig, args.mode)
+        if not changes:
+            print(f"[OK] {dfile} ({browser_name}) needs no changes.")
+            continue
+        total_changed += 1
+        if not args.apply:
+            print(f"[DRY-RUN] {dfile} ({browser_name}):")
+            for c in changes:
+                print(f"    - {c}")
+            continue
+
+        if backup_root is None:
+            backup_root = Path.home() / ".local" / "share" / "gnome-keyring-doctor" / "backups" / stamp
+        bak_dir = backup_root / parent_tag
+        bak_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(dfile, bak_dir / dfile.name)
+        dfile.write_text(updated, encoding="utf-8")
+        if parent_tag == "applications":
+            modified_apps_dir = True
+        print(f"[UPDATED] {dfile} (backup: {bak_dir / dfile.name}):")
+        for c in changes:
+            print(f"    - {c}")
+
+    if total_changed == 0:
+        print("All checked .desktop files are already clean.")
+    elif not args.apply:
+        print("\nDry-run only. Re-run with '--apply' to write changes.")
+    elif modified_apps_dir and shutil.which("update-desktop-database"):
+        res = run_cmd(["update-desktop-database", str(app_dir)])
+        if res.returncode == 0:
+            print(f"Refreshed desktop database: {app_dir}")
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="gnome-keyring-doctor",
@@ -658,6 +814,24 @@ def build_parser():
     p_bak = sub.add_parser("backup-sessions", help="Back up Chrome/Chromium/Brave/Vivaldi Sessions/ directories")
     p_bak.add_argument("--out-suffix", help="Custom suffix for Sessions.bak-<suffix> (default: timestamp)")
     p_bak.set_defaults(func=cmd_backup_sessions)
+
+    p_fix_desk = sub.add_parser(
+        "fix-chrome-desktop",
+        help="Strip conflicting --ozone-platform overrides and fix misplaced MimeType= in user .desktop launchers",
+    )
+    p_fix_desk.add_argument(
+        "--mode",
+        choices=("strip", "wayland", "x11"),
+        default="strip",
+        help="How to handle --ozone-platform in Exec= lines (default: strip so *-flags.conf controls it)",
+    )
+    p_fix_desk.add_argument(
+        "--all-browsers",
+        action="store_true",
+        help="Also check Chromium and Brave user .desktop files even without *-flags.conf",
+    )
+    p_fix_desk.add_argument("--apply", action="store_true", help="Write changes to disk (dry-run by default)")
+    p_fix_desk.set_defaults(func=cmd_fix_chrome_desktop)
 
     return parser
 

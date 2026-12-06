@@ -10,6 +10,7 @@ On Linux systems using **GDM auto-login** (`AutomaticLoginEnable=True`) or a pas
 2. **Stuck `SystemPrompter` Queue (`/org/freedesktop/secrets/prompt/u1`):** Autostarted Chromium/Electron apps race `gnome-shell` at login before the shell prompt handler is ready, leaving stuck prompt objects (`u1`, `u2`, `u4`, ...) in `org.freedesktop.secrets`. Every subsequent unlock attempt silently queues behind the dead prompt and **no password dialog ever appears**.
 3. **Duplicate Keyrings (`Default_Keyring` vs `Login`):** Some desktop setups end up with two persistent keyrings — `Login` (often blank-passworded and auto-unlocked) and `Default_Keyring` (password-protected and set as `default`). Browser keys end up in `Default_Keyring` while CLI tools (like `gh`) use `Login`.
 4. **Lost Chrome Tabs After a Locked Reboot:** Launching Chrome while the keyring is locked writes an empty `Session_*` file. Chrome only keeps the two newest `Session_*` files, so restarting Chrome a second time rotates out your intact pre-reboot tabs unless you back up `Sessions/` first.
+5. **Conflicting `--ozone-platform` Flags on GNOME Wayland:** Having `--ozone-platform=wayland` in `~/.config/chrome-flags.conf` while `~/.local/share/applications/google-chrome.desktop` or `~/.config/autostart/google-chrome.desktop` passes `--ozone-platform=x11` causes the `.desktop` argument to override `chrome-flags.conf`, forcing Chrome onto XWayland (leading to tab-click/input glitches and GPU mailbox errors).
 
 ## Emergency One-Line Commands
 
@@ -18,6 +19,10 @@ Run any of these directly in a terminal (each is a single executable line):
 - **Check if the keyring is locked or prompts are jammed:**
   ```bash
   busctl --user get-property org.freedesktop.secrets /org/freedesktop/secrets/aliases/default org.freedesktop.Secret.Collection Locked && busctl --user tree org.freedesktop.secrets
+  ```
+- **Check which ozone platform (`wayland` vs `x11`) Chrome/Brave GPU processes are actually using:**
+  ```bash
+  ps -eo pid,args | grep -E 'chrome|brave' | grep 'type=gpu-process'
   ```
 - **Unjam stuck prompts and force the GNOME unlock dialog to appear:**
   ```bash
@@ -66,6 +71,10 @@ gnome-keyring-doctor delay-autostart --apply
 
 # 6. Back up Chrome/Chromium/Brave/Vivaldi Sessions/ directories and inspect Session_* sizes
 gnome-keyring-doctor backup-sessions
+
+# 7. Preview and strip conflicting --ozone-platform=x11 overrides from user .desktop / autostart launchers
+gnome-keyring-doctor fix-chrome-desktop
+gnome-keyring-doctor fix-chrome-desktop --apply
 ```
 
 ## How `consolidate` Protects Your Secrets
