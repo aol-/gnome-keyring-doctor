@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+"""gnome-keyring-doctor: Diagnose and fix GNOME Keyring prompt deadlocks,
+duplicate keyrings, and Chromium/Brave startup lockups on Linux.
+"""
+
+import argparse
+import configparser
+import datetime as dt
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+CHROMIUM_ELECTRON_HINTS = (
+    "chrome",
+    "chromium",
+    "brave",
+    "vivaldi",
+    "edge",
+    "discord",
+    "slack",
+    "code",
+    "electron",
+    "antigravity",
+    "obsidian",
+    "spotify",
+)
+
+
+def run_cmd(cmd, check=False):
+    """Run a subprocess and return CompletedProcess without raising unless asked."""
+    return subprocess.run(cmd, text=True, capture_output=True, check=check)
+
+
+def load_secret_module():
+    """Import gi.repository.Secret lazily so --help works even without PyGObject."""
+    try:
+        import gi
+
+        gi.require_version("Secret", "1")
+        from gi.repository import Secret
+
+        return Secret
+    except Exception as exc:
+        print(
+            f"error: failed to load gi.repository.Secret (install python-gobject / python3-gi and libsecret): {exc}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
+def get_secret_service(Secret, retries=10, delay=0.25):
+    """Connect to org.freedesktop.secrets and load all collections, retrying briefly after daemon restarts."""
+    last_exc = None
+    for attempt in range(retries):
+        try:
+            return Secret.Service.get_sync(Secret.ServiceFlags.LOAD_COLLECTIONS, None)
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(delay)
+    raise last_exc
+
+
+def collection_slug(col):
+    """Return the D-Bus object path leaf for a Secret.Collection."""
+    path = col.get_object_path() or ""
+    return path.rsplit("/", 1)[-1]
+
+
+def is_session_collection(col):
+    """Return True for the ephemeral 'session' collection."""
+    path = col.get_object_path() or ""
+    return path == "/org/freedesktop/secrets/collection/session"
+
+
+def find_collection(svc, spec):
+    """Locate a Secret.Collection by slug, object path, or label (never via for_alias_sync('login'))."""
+    spec_l = spec.lower()
+    for col in svc.get_collections():
+        if is_session_collection(col):
+            continue
+        path = col.get_object_path() or ""
+        slug = collection_slug(col)
+        label = col.get_label() or ""
+        if spec == path or spec_l == slug.lower() or spec_l == label.lower():
+            return col
+    return None
+
+
+def decode_dbus_slug(slug):
+    """Decode D-Bus object path escaping such as _5f -> '_'."""
+    return re.sub(r"_([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), slug)
+
+
+def get_stuck_prompts():
+    """Return a list of active /org/freedesktop/secrets/prompt/* D-Bus object paths."""
+    res = run_cmd(["busctl", "--user", "tree", "--list", "org.freedesktop.secrets"])
+    if res.returncode != 0:
+        return []
+    prompts = []
+    for line in res.stdout.splitlines():
+        p = line.strip()
+        if p.startswith("/org/freedesktop/secrets/prompt/"):
+            prompts.append(p)
+    return prompts
+
+
+def keyrings_dir():
+    return Path.home() / ".local" / "share" / "keyrings"
+
+
+def check_gdm_autologin():
+    """Inspect GDM config for AutomaticLoginEnable=True if readable."""
+    for cfg_path in (Path("/etc/gdm/custom.conf"), Path("/etc/gdm3/custom.conf")):
+        if not cfg_path.is_file():
+            continue
+        try:
+            text = cfg_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        cp = configparser.ConfigParser(interpolation=None)
+        try:
+            cp.read_string(text)
+        except configparser.Error:
+            continue
+        if cp.has_section("daemon"):
+            enabled = cp.get("daemon", "AutomaticLoginEnable", fallback="").strip().lower()
+            user = cp.get("daemon", "AutomaticLogin", fallback="").strip()
+            if enabled in ("true", "1", "yes"):
+                return (cfg_path, user or "<enabled>")
+    return None
+
+
+def is_chromium_electron_desktop(path, text):
+    """Heuristic match for Chromium/Electron autostart .desktop files."""
+    low = f"{path.name}\n{text}".lower()
+    return any(hint in low for hint in CHROMIUM_ELECTRON_HINTS)
+
+
+def inspect_autostart_files():
+    """Return list of (Path, is_target, delay_value_or_None)."""
+    autostart_dir = Path.home() / ".config" / "autostart"
+    results = []
+    if not autostart_dir.is_dir():
+        return results
+    for entry in sorted(autostart_dir.glob("*.desktop")):
+        try:
+            text = entry.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        target = is_chromium_electron_desktop(entry, text)
+        m = re.search(r"^X-GNOME-Autostart-Delay\s*=\s*(\d+)", text, re.MULTILINE)
+        delay = int(m.group(1)) if m else None
+        results.append((entry, target, delay))
+    return results
+
+
+def inspect_chrome_flags_and_desktop():
+    """Check for --ozone-platform conflicts and misplaced MimeType= keys."""
+    issues = []
+    flags_file = Path.home() / ".config" / "chrome-flags.conf"
+    desktop_file = Path.home() / ".local" / "share" / "applications" / "google-chrome.desktop"
+
+    flags_ozone = None
+    if flags_file.is_file():
+        for line in flags_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if s.startswith("#") or not s:
+                continue
+            m = re.search(r"--ozone-platform(?:=|\s+)(\S+)", s)
+            if m:
+                flags_ozone = m.group(1)
+
+    desktop_ozone = None
+    if desktop_file.is_file():
+        lines = desktop_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        section = None
+        for idx, line in enumerate(lines, 1):
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                section = stripped[1:-1]
+                continue
+            if section == "Desktop Entry" and stripped.startswith("Exec="):
+                m = re.search(r"--ozone-platform(?:=|\s+)(\S+)", stripped)
+                if m:
+                    desktop_ozone = m.group(1)
+            elif section != "Desktop Entry" and stripped.startswith("MimeType="):
+                issues.append(
+                    f"{desktop_file}: misplaced MimeType= in [{section}] (line {idx})"
+                )
+
+    if flags_ozone and desktop_ozone and flags_ozone != desktop_ozone:
+        issues.append(
+            f"Conflicting Chrome ozone platform: {flags_file} sets '{flags_ozone}' while {desktop_file} sets '{desktop_ozone}'"
+        )
+    return issues
+
+
+def cmd_status(_args):
+    """Print diagnostic report of GNOME Keyring, prompts, autostart, and Chrome flags."""
+    Secret = load_secret_module()
+    svc = get_secret_service(Secret)
+    default_col = Secret.Collection.for_alias_sync(
+        svc, "default", Secret.CollectionFlags.NONE, None
+    )
+    default_path = default_col.get_object_path() if default_col else None
+
+    print("=== GNOME Keyring Collections ===")
+    collections = [c for c in svc.get_collections() if not is_session_collection(c)]
+    for col in collections:
+        path = col.get_object_path()
+        label = col.get_label()
+        locked = col.get_locked()
+        items = col.get_items()
+        tag = " [DEFAULT]" if path == default_path else ""
+        print(f"- {label} ({path}){tag}: locked={locked}, items={len(items)}")
+
+    if len(collections) > 1:
+        print(
+            "WARN: Multiple persistent keyrings detected. Consolidate into 'Login' to avoid split secrets or double unlock prompts."
+        )
+
+    kdir = keyrings_dir()
+    print("\n=== Keyring Files (~/.local/share/keyrings) ===")
+    if kdir.is_dir():
+        def_file = kdir / "default"
+        if def_file.is_file():
+            print(f"- default -> {def_file.read_text(encoding='utf-8', errors='replace').strip()!r}")
+        for kf in sorted(kdir.glob("*.keyring")):
+            print(f"- {kf.name} ({kf.stat().st_size} bytes)")
+    else:
+        print("- Directory does not exist yet.")
+
+    prompts = get_stuck_prompts()
+    print("\n=== Active D-Bus Prompts (org.freedesktop.secrets) ===")
+    if prompts:
+        for p in prompts:
+            print(f"- STUCK PROMPT: {p}")
+        print("WARN: Stuck SystemPrompter prompts block new unlock dialogs. Run 'gnome-keyring-doctor unjam'.")
+    else:
+        print("- None (prompt queue clear)")
+
+    autologin = check_gdm_autologin()
+    if autologin:
+        cfg_path, user = autologin
+        print(f"\n=== GDM Auto-Login ===")
+        print(
+            f"WARN: {cfg_path} has AutomaticLoginEnable=True (user={user}). "
+            "PAM cannot unlock a password-protected keyring without a login password; "
+            "if 'Login' is passworded, Chromium/Electron apps will block until unlocked."
+        )
+
+    autostart = inspect_autostart_files()
+    missing_delay = [e for (e, target, delay) in autostart if target and delay is None]
+    print("\n=== Autostart Delay Check ===")
+    if not autostart:
+        print("- No ~/.config/autostart/*.desktop entries found.")
+    elif missing_delay:
+        for entry in missing_delay:
+            print(f"- MISSING X-GNOME-Autostart-Delay: {entry}")
+        print("WARN: Run 'gnome-keyring-doctor delay-autostart --apply' to prevent boot-time prompt races.")
+    else:
+        print("- All detected Chromium/Electron autostart entries have X-GNOME-Autostart-Delay configured.")
+
+    chrome_issues = inspect_chrome_flags_and_desktop()
+    if chrome_issues:
+        print("\n=== Chrome Desktop/Flags Warnings ===")
+        for issue in chrome_issues:
+            print(f"- WARN: {issue}")
+
+    return 0
+
+
+def cmd_unjam(args):
+    """Dismiss stuck Secret.Prompt objects, restart daemon, and trigger unlock."""
+    prompts = get_stuck_prompts()
+    if prompts:
+        print(f"Found {len(prompts)} active prompt(s): {', '.join(prompts)}")
+    else:
+        print("No active prompts found in org.freedesktop.secrets.")
+
+    if args.dry_run:
+        print("[dry-run] Would dismiss prompts, terminate stray --unlock processes, restart gnome-keyring-daemon.service (unless --no-restart), and trigger unlock.")
+        return 0
+
+    for p in prompts:
+        res = run_cmd(
+            [
+                "busctl",
+                "--user",
+                "call",
+                "org.freedesktop.secrets",
+                p,
+                "org.freedesktop.Secret.Prompt",
+                "Dismiss",
+            ]
+        )
+        status = "dismissed" if res.returncode == 0 else f"dismiss failed ({res.stderr.strip()})"
+        print(f"- {p}: {status}")
+
+    run_cmd(["pkill", "-f", "gnome-keyring-daemon --unlock"])
+
+    if not args.no_restart:
+        res = run_cmd(["systemctl", "--user", "restart", "gnome-keyring-daemon.service"])
+        if res.returncode != 0:
+            print(
+                f"warn: systemctl --user restart gnome-keyring-daemon.service returned {res.returncode}: {res.stderr.strip()}",
+                file=sys.stderr,
+            )
+        else:
+            print("- Restarted gnome-keyring-daemon.service")
+
+    Secret = load_secret_module()
+    svc = get_secret_service(Secret)
+    if args.collection:
+        col = find_collection(svc, args.collection)
+        if not col:
+            print(f"error: collection '{args.collection}' not found.", file=sys.stderr)
+            return 1
+    else:
+        col = Secret.Collection.for_alias_sync(
+            svc, "default", Secret.CollectionFlags.NONE, None
+        )
+        if not col:
+            col = find_collection(svc, "login")
+
+    if not col:
+        print("error: no target collection found to unlock.", file=sys.stderr)
+        return 1
+
+    if not col.get_locked():
+        print(f"- Collection '{col.get_label()}' ({col.get_object_path()}) is already unlocked.")
+        return 0
+
+    print(f"- Triggering unlock for '{col.get_label()}' ({col.get_object_path()})...")
+    unlocked = svc.unlock_sync([col], None)
+    print(f"- Unlock completed (locked={col.get_locked()}, unlocked_count={len(unlocked[1]) if isinstance(unlocked, tuple) else 'ok'})")
+    return 1 if col.get_locked() else 0
+
+
+def backup_keyrings_dir():
+    """Create a timestamped backup of ~/.local/share/keyrings."""
+    src = keyrings_dir()
+    if not src.is_dir():
+        return None
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dst = src.parent / f"keyrings.bak-{stamp}"
+    shutil.copytree(src, dst)
+    return dst
+
+
+def resolve_source_keyring_file(col):
+    """Map a Secret.Collection slug (e.g. Default_5fKeyring) to its .keyring file."""
+    slug = collection_slug(col)
+    decoded = decode_dbus_slug(slug)
+    kdir = keyrings_dir()
+    candidates = [kdir / f"{decoded}.keyring", kdir / f"{slug}.keyring"]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def cmd_consolidate(args):
+    """Safely migrate items from a duplicate keyring into Login without printing secrets."""
+    Secret = load_secret_module()
+    svc = get_secret_service(Secret)
+
+    target_col = find_collection(svc, args.target)
+    if not target_col:
+        print(f"error: target collection '{args.target}' not found.", file=sys.stderr)
+        return 1
+
+    source_col = None
+    if args.source:
+        source_col = find_collection(svc, args.source)
+    else:
+        default_col = Secret.Collection.for_alias_sync(
+            svc, "default", Secret.CollectionFlags.NONE, None
+        )
+        if default_col and default_col.get_object_path() != target_col.get_object_path():
+            source_col = default_col
+        else:
+            for col in svc.get_collections():
+                if not is_session_collection(col) and col.get_object_path() != target_col.get_object_path():
+                    source_col = col
+                    break
+
+    if not source_col:
+        print(f"Nothing to consolidate: no non-'{target_col.get_label()}' persistent keyring found.")
+        return 0
+
+    if source_col.get_object_path() == target_col.get_object_path():
+        print("error: source and target collections are identical.", file=sys.stderr)
+        return 1
+
+    if source_col.get_locked() or target_col.get_locked():
+        print(
+            f"error: both collections must be unlocked before consolidating "
+            f"(source locked={source_col.get_locked()}, target locked={target_col.get_locked()}). "
+            "Run 'gnome-keyring-doctor unjam' first.",
+            file=sys.stderr,
+        )
+        return 1
+
+    src_items = source_col.get_items()
+    dst_items = target_col.get_items()
+
+    dst_index = {}
+    for item in dst_items:
+        key = tuple(sorted((item.get_attributes() or {}).items()))
+        dst_index[key] = item
+
+    src_keyring_file = resolve_source_keyring_file(source_col)
+    src_keyring_name = src_keyring_file.name if src_keyring_file else f"{decode_dbus_slug(collection_slug(source_col))}.keyring"
+
+    to_copy = []
+    to_skip = []
+    for item in src_items:
+        attrs = item.get_attributes() or {}
+        key = tuple(sorted(attrs.items()))
+        existing = dst_index.get(key)
+        if existing is not None and not args.force_overwrite:
+            if existing.get_modified() >= item.get_modified():
+                to_skip.append((item, existing))
+                continue
+        to_copy.append((item, existing))
+
+    stale_unlock_items = []
+    for item in dst_items:
+        attrs = item.get_attributes() or {}
+        if attrs.get("keyring", "").endswith(f"/{src_keyring_name}"):
+            stale_unlock_items.append(item)
+
+    print(
+        f"Consolidation plan: {source_col.get_label()} ({source_col.get_object_path()}) -> "
+        f"{target_col.get_label()} ({target_col.get_object_path()})"
+    )
+    for item, existing in to_copy:
+        action = "OVERWRITE (source newer)" if existing else "COPY"
+        print(f"  [{action}] {item.get_label()} (schema={ (item.get_attributes() or {}).get('xdg:schema', 'org.freedesktop.Secret.Generic') })")
+    for item, existing in to_skip:
+        print(
+            f"  [SKIP] {item.get_label()} (target modified={existing.get_modified()} >= source modified={item.get_modified()})"
+        )
+    for item in stale_unlock_items:
+        print(f"  [DELETE STALE] {item.get_label()} ({item.get_object_path()})")
+    print(f"  [ALIAS] Set 'default' -> {target_col.get_label()}")
+    if args.remove_source and src_keyring_file:
+        print(f"  [REMOVE SOURCE FILE] {src_keyring_file} (after backup & verification)")
+
+    if not args.apply:
+        print("\nDry-run only. Re-run with '--apply' to execute.")
+        return 0
+
+    backup_path = backup_keyrings_dir()
+    print(f"\nCreated backup: {backup_path}")
+
+    for item, _existing in to_copy:
+        label = item.get_label()
+        attrs = dict(item.get_attributes() or {})
+        item.load_secret_sync(None)
+        secret_val = item.get_secret()
+        src_has_secret = secret_val is not None and len(secret_val.get()) > 0
+
+        schema_name = attrs.get("xdg:schema", "org.freedesktop.Secret.Generic")
+        clean_attrs = {k: v for k, v in attrs.items() if k != "xdg:schema"}
+        schema_cols = {k: Secret.SchemaAttributeType.STRING for k in clean_attrs}
+        schema = Secret.Schema.new(schema_name, Secret.SchemaFlags.NONE, schema_cols)
+
+        created = Secret.Item.create_sync(
+            target_col,
+            schema,
+            clean_attrs,
+            label,
+            secret_val,
+            Secret.ItemCreateFlags.REPLACE,
+            None,
+        )
+        created.load_secret_sync(None)
+        created_secret = created.get_secret()
+        dst_has_secret = created_secret is not None and len(created_secret.get()) > 0
+
+        if created.get_label() != label or dict(created.get_attributes() or {}) != attrs or (src_has_secret and not dst_has_secret):
+            print(
+                f"error: verification failed after copying '{label}'. Aborting without changing default alias or deleting source.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"  [VERIFIED] {label}")
+
+    svc.set_alias_sync("default", target_col, None)
+    print(f"Updated 'default' alias -> {target_col.get_label()}")
+
+    for item in stale_unlock_items:
+        label = item.get_label()
+        item.delete_sync(None)
+        print(f"Deleted stale unlock entry: {label}")
+
+    if args.remove_source:
+        if not backup_path or not backup_path.is_dir():
+            print("error: backup directory missing; refusing to remove source keyring file.", file=sys.stderr)
+            return 1
+        if src_keyring_file and src_keyring_file.is_file():
+            src_keyring_file.unlink()
+            print(f"Removed source keyring file: {src_keyring_file}")
+        else:
+            print("warn: source .keyring file was not found on disk; skipped removal.")
+
+    if args.restart_daemon:
+        res = run_cmd(["systemctl", "--user", "restart", "gnome-keyring-daemon.service"])
+        if res.returncode != 0:
+            print(
+                f"error: failed to restart gnome-keyring-daemon.service: {res.stderr.strip()}",
+                file=sys.stderr,
+            )
+            return 1
+        svc2 = get_secret_service(Secret)
+        new_default = Secret.Collection.for_alias_sync(
+            svc2, "default", Secret.CollectionFlags.NONE, None
+        )
+        print(
+            f"Restarted gnome-keyring-daemon.service; default='{new_default.get_label() if new_default else None}', "
+            f"locked={new_default.get_locked() if new_default else None}"
+        )
+
+    return 0
+
+
+def insert_autostart_delay(text, delay):
+    """Insert or update X-GNOME-Autostart-Delay=<delay> inside [Desktop Entry]."""
+    lines = text.splitlines(keepends=True)
+    in_entry = False
+    entry_end_idx = None
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_entry and entry_end_idx is None:
+                entry_end_idx = idx
+            in_entry = stripped == "[Desktop Entry]"
+            continue
+        if in_entry and re.match(r"^X-GNOME-Autostart-Delay\s*=", stripped):
+            newline = "\n" if line.endswith("\n") else ""
+            lines[idx] = f"X-GNOME-Autostart-Delay={delay}{newline}"
+            return "".join(lines)
+
+    insert_at = entry_end_idx if entry_end_idx is not None else len(lines)
+    if insert_at > 0 and not lines[insert_at - 1].endswith("\n"):
+        lines[insert_at - 1] += "\n"
+    lines.insert(insert_at, f"X-GNOME-Autostart-Delay={delay}\n")
+    return "".join(lines)
+
+
+def cmd_delay_autostart(args):
+    """Add X-GNOME-Autostart-Delay to Chromium/Electron autostart .desktop files."""
+    entries = inspect_autostart_files()
+    if not entries:
+        print("No ~/.config/autostart/*.desktop entries found.")
+        return 0
+
+    changed = 0
+    for path, is_target, current_delay in entries:
+        if not args.all and not is_target:
+            continue
+        if current_delay == args.delay:
+            print(f"[OK] {path} already has X-GNOME-Autostart-Delay={args.delay}")
+            continue
+        changed += 1
+        if not args.apply:
+            print(f"[DRY-RUN] Would set X-GNOME-Autostart-Delay={args.delay} in {path}")
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        updated = insert_autostart_delay(text, args.delay)
+        path.write_text(updated, encoding="utf-8")
+        print(f"[UPDATED] {path}: X-GNOME-Autostart-Delay={args.delay}")
+
+    if changed == 0:
+        print("No matching autostart entries needed changes.")
+    elif not args.apply:
+        print("\nDry-run only. Re-run with '--apply' to write changes.")
+    return 0
+
+
+def cmd_backup_sessions(args):
+    """Back up Chromium/Chrome/Brave/Vivaldi Sessions/ directories before rotation."""
+    cfg_root = Path.home() / ".config"
+    browser_dirs = [
+        cfg_root / "google-chrome",
+        cfg_root / "chromium",
+        cfg_root / "BraveSoftware" / "Brave-Browser",
+        cfg_root / "vivaldi",
+    ]
+    suffix = args.out_suffix or dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    found = 0
+
+    for bdir in browser_dirs:
+        if not bdir.is_dir():
+            continue
+        for sessions_dir in sorted(bdir.glob("*/Sessions")):
+            if not sessions_dir.is_dir():
+                continue
+            files = sorted(sessions_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+            if not files:
+                continue
+            found += 1
+            backup_dir = sessions_dir.parent / f"Sessions.bak-{suffix}"
+            if backup_dir.exists():
+                print(f"[SKIP] Backup already exists: {backup_dir}")
+            else:
+                shutil.copytree(sessions_dir, backup_dir)
+                print(f"[BACKED UP] {sessions_dir} -> {backup_dir}")
+            for f in files:
+                if f.name.startswith("Session_") or f.name.startswith("Tabs_"):
+                    st = f.stat()
+                    ts = dt.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+                    print(f"    {f.name}: {st.st_size} bytes ({ts})")
+
+    if found == 0:
+        print("No non-empty browser Sessions/ directories found under ~/.config/.")
+    return 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="gnome-keyring-doctor",
+        description="Diagnose and fix GNOME Keyring prompt deadlocks, duplicate keyrings, and Chromium/Brave lockups.",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    p_status = sub.add_parser("status", help="Inspect keyrings, D-Bus prompts, autostart delays, and Chrome flags (default)")
+    p_status.set_defaults(func=cmd_status)
+
+    p_unjam = sub.add_parser("unjam", help="Dismiss stuck org.freedesktop.secrets prompts, restart daemon, and prompt unlock")
+    p_unjam.add_argument("--collection", help="Collection slug, path, or label to unlock (defaults to 'default' alias or 'login')")
+    p_unjam.add_argument("--no-restart", action="store_true", help="Do not restart gnome-keyring-daemon.service")
+    p_unjam.add_argument("--dry-run", action="store_true", help="Preview actions without modifying state")
+    p_unjam.set_defaults(func=cmd_unjam)
+
+    p_cons = sub.add_parser("consolidate", help="Merge duplicate keyring items into Login (dry-run by default)")
+    p_cons.add_argument("--source", help="Source collection slug, path, or label (auto-detects non-target collection)")
+    p_cons.add_argument("--target", default="login", help="Target collection slug, path, or label (default: login)")
+    p_cons.add_argument("--apply", action="store_true", help="Execute migration (without this flag, only prints plan)")
+    p_cons.add_argument("--remove-source", action="store_true", help="Remove source .keyring file after backup and verification")
+    p_cons.add_argument("--restart-daemon", action="store_true", help="Restart gnome-keyring-daemon.service after migration")
+    p_cons.add_argument("--force-overwrite", action="store_true", help="Overwrite target items even if target is newer or equal")
+    p_cons.set_defaults(func=cmd_consolidate)
+
+    p_delay = sub.add_parser("delay-autostart", help="Add X-GNOME-Autostart-Delay to Chromium/Electron autostart entries")
+    p_delay.add_argument("--delay", type=int, default=10, help="Delay in seconds (default: 10)")
+    p_delay.add_argument("--all", action="store_true", help="Apply to all ~/.config/autostart/*.desktop files")
+    p_delay.add_argument("--apply", action="store_true", help="Write changes to disk (dry-run by default)")
+    p_delay.set_defaults(func=cmd_delay_autostart)
+
+    p_bak = sub.add_parser("backup-sessions", help="Back up Chrome/Chromium/Brave/Vivaldi Sessions/ directories")
+    p_bak.add_argument("--out-suffix", help="Custom suffix for Sessions.bak-<suffix> (default: timestamp)")
+    p_bak.set_defaults(func=cmd_backup_sessions)
+
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        return cmd_status(args)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
