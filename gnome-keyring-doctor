@@ -1,18 +1,27 @@
 #!/usr/bin/env python3
 """gnome-keyring-doctor: Diagnose and fix GNOME Keyring prompt deadlocks,
-duplicate keyrings, and Chromium/Brave startup lockups on Linux.
+duplicate keyrings, systemd/portal environment drift, and Chromium/Brave
+startup lockups on Linux.
+
+License: GPL-3.0-or-later
 """
 
 import argparse
 import configparser
 import datetime as dt
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+
+VERSION = "1.2.0"
+BACKUP_MANIFEST_NAME = "BACKUP_MANIFEST.sha256.json"
 
 CHROMIUM_ELECTRON_HINTS = (
     "chrome",
@@ -30,12 +39,215 @@ CHROMIUM_ELECTRON_HINTS = (
 )
 
 
-def run_cmd(cmd, check=False):
+class BackupVerificationError(RuntimeError):
+    """Raised when SHA-256 backup verification fails prior to a repair."""
+
+
+def run_cmd(cmd, check=False, timeout=5.0):
     """Run a subprocess and return CompletedProcess without raising unless asked."""
-    return subprocess.run(cmd, text=True, capture_output=True, check=check)
+    try:
+        return subprocess.run(cmd, text=True, capture_output=True, check=check, timeout=timeout)
+    except FileNotFoundError as exc:
+        if check:
+            raise
+        return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+    except subprocess.TimeoutExpired as exc:
+        if check:
+            raise
+        return subprocess.CompletedProcess(cmd, 124, exc.stdout or "", f"timeout after {timeout}s")
 
 
-def load_secret_module():
+def compute_file_sha256(path):
+    """Compute SHA-256 hex digest of a regular file using streaming 64 KiB reads."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def atomic_write_text(path, text):
+    """Atomically write UTF-8 text to path, preserving mode if the file exists."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    orig_mode = None
+    if target.exists():
+        try:
+            orig_mode = target.stat().st_mode & 0o777
+        except OSError:
+            orig_mode = None
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if orig_mode is not None:
+            os.chmod(tmp_name, orig_mode)
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def create_verified_file_backup(src_path, dst_path):
+    """Copy a single file and verify SHA-256 and byte size match before returning."""
+    src = Path(src_path)
+    dst = Path(dst_path)
+    if not src.is_file():
+        raise BackupVerificationError(f"Source file missing: {src}")
+    src_size = src.stat().st_size
+    src_hash = compute_file_sha256(src)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    if not dst.is_file():
+        raise BackupVerificationError(f"Backup file was not created: {dst}")
+    dst_size = dst.stat().st_size
+    dst_hash = compute_file_sha256(dst)
+    if dst_size != src_size or dst_hash != src_hash:
+        raise BackupVerificationError(
+            f"SHA-256 backup mismatch for {src} -> {dst} "
+            f"(src={src_hash[:12]}:{src_size}B, dst={dst_hash[:12]}:{dst_size}B)"
+        )
+    return {"source": str(src), "backup": str(dst), "size": dst_size, "sha256": dst_hash}
+
+
+def _collect_dir_hashes(root_dir, exclude_names=()):
+    root = Path(root_dir)
+    records = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        rel = p.relative_to(root).as_posix()
+        if p.name in exclude_names:
+            continue
+        records[rel] = {
+            "size": p.stat().st_size,
+            "sha256": compute_file_sha256(p),
+        }
+    return records
+
+
+def _unique_backup_dir(base_parent, stamp):
+    cand = Path(base_parent) / stamp
+    if not cand.exists():
+        return cand
+    pid_cand = Path(base_parent) / f"{stamp}-{os.getpid()}"
+    if not pid_cand.exists():
+        return pid_cand
+    for idx in range(1, 1000):
+        seq_cand = Path(base_parent) / f"{stamp}-{os.getpid()}-{idx}"
+        if not seq_cand.exists():
+            return seq_cand
+    raise BackupVerificationError(f"Could not allocate unique backup dir under {base_parent}")
+
+
+def create_verified_dir_backup(src_dir, dst_dir, restrict_mode=None):
+    """Copy src_dir -> dst_dir, verify every regular file's SHA-256 & size, and write a manifest."""
+    src = Path(src_dir)
+    dst = Path(dst_dir)
+    if not src.is_dir():
+        raise BackupVerificationError(f"Source directory missing: {src}")
+
+    src_records = _collect_dir_hashes(src, exclude_names=(BACKUP_MANIFEST_NAME,))
+    shutil.copytree(src, dst, symlinks=True)
+    if restrict_mode is not None:
+        try:
+            os.chmod(dst, restrict_mode)
+        except OSError:
+            pass
+
+    dst_records = _collect_dir_hashes(dst, exclude_names=(BACKUP_MANIFEST_NAME,))
+    if set(src_records.keys()) != set(dst_records.keys()):
+        missing = sorted(set(src_records.keys()) - set(dst_records.keys()))
+        extra = sorted(set(dst_records.keys()) - set(src_records.keys()))
+        raise BackupVerificationError(
+            f"Backup file set mismatch for {dst}: missing={missing}, extra={extra}"
+        )
+
+    for rel, sinfo in src_records.items():
+        dinfo = dst_records[rel]
+        if dinfo["size"] != sinfo["size"] or dinfo["sha256"] != sinfo["sha256"]:
+            raise BackupVerificationError(
+                f"Backup SHA-256 mismatch on '{rel}': "
+                f"src={sinfo['sha256'][:12]}, dst={dinfo['sha256'][:12]}"
+            )
+
+    manifest = {
+        "schema_version": 1,
+        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "source_dir": str(src),
+        "backup_dir": str(dst),
+        "file_count": len(dst_records),
+        "files": dst_records,
+    }
+    atomic_write_text(dst / BACKUP_MANIFEST_NAME, json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    return manifest
+
+
+def verify_backup_manifest(backup_dir):
+    """Re-verify every file listed in BACKUP_MANIFEST.sha256.json against disk."""
+    bdir = Path(backup_dir)
+    manifest_path = bdir / BACKUP_MANIFEST_NAME
+    if not bdir.is_dir() or not manifest_path.is_file():
+        raise BackupVerificationError(f"Backup manifest missing in {bdir}")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("manifest root must be an object")
+        files = manifest["files"]
+        if not isinstance(files, dict):
+            raise ValueError("manifest 'files' must be an object")
+    except Exception as exc:
+        raise BackupVerificationError(f"Corrupt backup manifest {manifest_path}: {exc}") from exc
+
+    bdir_resolved = bdir.resolve()
+    for rel, expected in files.items():
+        if not isinstance(rel, str) or not rel:
+            raise BackupVerificationError("Manifest contains invalid empty/non-string path key")
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            raise BackupVerificationError(f"Path traversal rejected in backup manifest: {rel!r}")
+        if not isinstance(expected, dict):
+            raise BackupVerificationError(f"Malformed manifest entry for {rel!r}: expected object")
+        exp_size = expected.get("size")
+        exp_hash = expected.get("sha256")
+        if (
+            isinstance(exp_size, bool)
+            or not isinstance(exp_size, int)
+            or exp_size < 0
+            or not isinstance(exp_hash, str)
+            or not re.fullmatch(r"[0-9a-fA-F]{64}", exp_hash)
+        ):
+            raise BackupVerificationError(f"Malformed size/sha256 in manifest entry for {rel!r}")
+
+        fpath = bdir / rel_path
+        if fpath.is_symlink():
+            raise BackupVerificationError(f"Symlink entry rejected during backup verification: {rel!r}")
+        try:
+            resolved = fpath.resolve(strict=True)
+        except OSError as exc:
+            raise BackupVerificationError(f"Backup file missing during verification: {fpath}") from exc
+        if not resolved.is_relative_to(bdir_resolved) or not resolved.is_file():
+            raise BackupVerificationError(f"Manifest path escapes backup directory: {rel!r}")
+
+        actual_size = resolved.stat().st_size
+        actual_hash = compute_file_sha256(resolved)
+        if actual_size != exp_size or actual_hash.lower() != exp_hash.lower():
+            raise BackupVerificationError(
+                f"Backup integrity check failed for {fpath}: "
+                f"expected {exp_hash[:12]}, got {actual_hash[:12]}"
+            )
+    return manifest
+
+
+def load_secret_module(exit_on_error=True):
     """Import gi.repository.Secret lazily so --help works even without PyGObject."""
     try:
         import gi
@@ -45,11 +257,11 @@ def load_secret_module():
 
         return Secret
     except Exception as exc:
-        print(
-            f"error: failed to load gi.repository.Secret (install python-gobject / python3-gi and libsecret): {exc}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+        msg = f"failed to load gi.repository.Secret (install python-gobject / python3-gi and libsecret): {exc}"
+        if exit_on_error:
+            print(f"error: {msg}", file=sys.stderr)
+            sys.exit(1)
+        raise RuntimeError(msg) from exc
 
 
 def get_secret_service(Secret, retries=10, delay=0.25):
@@ -111,6 +323,206 @@ def get_stuck_prompts():
 
 def keyrings_dir():
     return Path.home() / ".local" / "share" / "keyrings"
+
+
+def _parse_unix_bus_socket(dbus_addr):
+    """Extract Unix socket path from unix:path=/... D-Bus address, or None."""
+    if not dbus_addr:
+        return None
+    m = re.search(r"unix:[^;]*\bpath=([^,;]+)", dbus_addr)
+    return m.group(1) if m else None
+
+
+def _parse_systemd_env_output(stdout):
+    env = {}
+    for line in stdout.splitlines():
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        env[key] = val
+    return env
+
+
+def _inspect_portal_secret_configs():
+    """Inspect user & system xdg-desktop-portal portals.conf for Secret portal overrides."""
+    cfg_paths = [
+        Path.home() / ".config" / "xdg-desktop-portal" / "portals.conf",
+        Path.home() / ".config" / "xdg-desktop-portal" / "gnome-portals.conf",
+        Path("/etc/xdg-desktop-portal/portals.conf"),
+        Path("/usr/share/xdg-desktop-portal/gnome-portals.conf"),
+        Path("/usr/share/xdg-desktop-portal/portals.conf"),
+    ]
+    found = []
+    for path in cfg_paths:
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        cp = configparser.ConfigParser(interpolation=None)
+        try:
+            cp.read_string(text)
+        except configparser.Error:
+            continue
+        secret_impl = None
+        default_impl = None
+        if cp.has_section("preferred"):
+            secret_impl = cp.get("preferred", "org.freedesktop.impl.portal.Secret", fallback=None)
+            default_impl = cp.get("preferred", "default", fallback=None)
+        if secret_impl is not None or default_impl is not None:
+            found.append({
+                "path": str(path),
+                "secret": secret_impl,
+                "default": default_impl,
+            })
+    return found
+
+
+def inspect_systemd_user_env():
+    """Check systemd --user environment (DBUS_SESSION_BUS_ADDRESS, SSH_AUTH_SOCK)
+    and xdg-desktop-portal keyring / Secret portal readiness."""
+    issues = []
+    proc_dbus = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+    proc_ssh = os.environ.get("SSH_AUTH_SOCK", "")
+
+    sd_res = run_cmd(["systemctl", "--user", "show-environment"])
+    sd_available = sd_res.returncode == 0
+    sd_env = _parse_systemd_env_output(sd_res.stdout) if sd_available else {}
+    sd_dbus = sd_env.get("DBUS_SESSION_BUS_ADDRESS", "")
+    sd_ssh = sd_env.get("SSH_AUTH_SOCK", "")
+
+    if not sd_available:
+        issues.append(
+            f"systemd --user environment unreachable ({sd_res.stderr.strip() or f'exit {sd_res.returncode}'})."
+        )
+
+    # 1. DBUS_SESSION_BUS_ADDRESS check
+    eff_dbus = proc_dbus or sd_dbus
+    dbus_sock = _parse_unix_bus_socket(eff_dbus)
+    dbus_sock_exists = Path(dbus_sock).exists() if dbus_sock else None
+    dbus_matches = bool(proc_dbus and sd_dbus and proc_dbus == sd_dbus)
+    if not proc_dbus:
+        issues.append("DBUS_SESSION_BUS_ADDRESS is unset in the current shell environment.")
+    if sd_available and not sd_dbus:
+        issues.append(
+            "DBUS_SESSION_BUS_ADDRESS is missing from systemd --user environment "
+            "(run: systemctl --user import-environment DBUS_SESSION_BUS_ADDRESS)."
+        )
+    elif sd_available and proc_dbus and sd_dbus and proc_dbus != sd_dbus:
+        issues.append(
+            f"DBUS_SESSION_BUS_ADDRESS mismatch between process ('{proc_dbus}') and systemd --user ('{sd_dbus}')."
+        )
+    if dbus_sock is not None and not dbus_sock_exists:
+        issues.append(f"DBUS_SESSION_BUS_ADDRESS socket does not exist: {dbus_sock}")
+
+    # 2. SSH_AUTH_SOCK check
+    eff_ssh = proc_ssh or sd_ssh
+    ssh_sock_exists = Path(eff_ssh).exists() if eff_ssh else False
+    ssh_matches = (proc_ssh == sd_ssh) if (proc_ssh and sd_ssh) else None
+    if not proc_ssh and not sd_ssh:
+        issues.append(
+            "SSH_AUTH_SOCK is unset in both process and systemd --user environments "
+            "(gcr-ssh-agent / gnome-keyring SSH agent socket not exported)."
+        )
+    else:
+        if eff_ssh and not ssh_sock_exists:
+            issues.append(f"SSH_AUTH_SOCK points to a missing/stale socket: {eff_ssh}")
+        if sd_available and proc_ssh and sd_ssh and proc_ssh != sd_ssh:
+            issues.append(
+                f"SSH_AUTH_SOCK mismatch between process ('{proc_ssh}') and systemd --user ('{sd_ssh}')."
+            )
+        elif sd_available and proc_ssh and not sd_ssh:
+            issues.append(
+                "SSH_AUTH_SOCK is set in process env but missing from systemd --user environment."
+            )
+
+    # 3. xdg-desktop-portal keyring / Secret portal check
+    portal_issues = []
+
+    def _unit_state(unit_name):
+        r = run_cmd(["systemctl", "--user", "is-active", unit_name])
+        out = (r.stdout or "").strip()
+        return out if out else (f"error({r.returncode})" if r.returncode != 0 else "unknown")
+
+    portal_state = _unit_state("xdg-desktop-portal.service") if sd_available else "unavailable"
+    gnome_portal_state = _unit_state("xdg-desktop-portal-gnome.service") if sd_available else "unavailable"
+    keyring_svc_state = _unit_state("gnome-keyring-daemon.service") if sd_available else "unavailable"
+
+    if sd_available and portal_state not in ("active", "activating"):
+        portal_issues.append(f"xdg-desktop-portal.service is {portal_state} (Flatpak/sandboxed apps need it for keyring access).")
+
+    bus_names = set()
+    bus_list = run_cmd(["busctl", "--user", "list", "--no-legend"])
+    if bus_list.returncode == 0:
+        for line in bus_list.stdout.splitlines():
+            parts = line.strip().split()
+            if parts:
+                bus_names.add(parts[0])
+    activatable_res = run_cmd(
+        [
+            "busctl",
+            "--user",
+            "call",
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "ListActivatableNames",
+        ]
+    )
+    if activatable_res.returncode == 0:
+        for tok in re.findall(r'"([^"]+)"', activatable_res.stdout):
+            bus_names.add(tok)
+
+    has_secret_portal_impl = "org.freedesktop.impl.portal.Secret" in bus_names
+    has_secret_service = "org.freedesktop.secrets" in bus_names
+    has_desktop_portal = "org.freedesktop.portal.Desktop" in bus_names
+    if bus_list.returncode == 0:
+        if not has_secret_portal_impl:
+            portal_issues.append(
+                "org.freedesktop.impl.portal.Secret is not active or activatable on the user D-Bus "
+                "(Flatpak/sandboxed apps may not be able to reach gnome-keyring)."
+            )
+        if not has_secret_service:
+            portal_issues.append("org.freedesktop.secrets is not active or activatable on the user D-Bus.")
+        if not has_desktop_portal:
+            portal_issues.append("org.freedesktop.portal.Desktop is not active or activatable on the user D-Bus.")
+
+    portals_conf = _inspect_portal_secret_configs()
+    for entry in portals_conf:
+        if entry["secret"] and entry["secret"].strip().lower() == "none":
+            portal_issues.append(f"Secret portal explicitly disabled in {entry['path']} (Secret=none).")
+
+    issues.extend(portal_issues)
+
+    return {
+        "systemd_user_available": sd_available,
+        "dbus_session_bus_address": {
+            "process": proc_dbus or None,
+            "systemd": sd_dbus or None,
+            "matches": dbus_matches,
+            "socket_path": dbus_sock,
+            "socket_exists": dbus_sock_exists,
+        },
+        "ssh_auth_sock": {
+            "process": proc_ssh or None,
+            "systemd": sd_ssh or None,
+            "matches": ssh_matches,
+            "socket_exists": ssh_sock_exists if eff_ssh else False,
+        },
+        "xdg_desktop_portal": {
+            "portal_service": portal_state,
+            "gnome_portal_service": gnome_portal_state,
+            "keyring_service": keyring_svc_state,
+            "secret_portal_available": has_secret_portal_impl,
+            "secret_portal_impl_available": has_secret_portal_impl,
+            "secret_service_available": has_secret_service,
+            "desktop_portal_available": has_desktop_portal,
+            "portals_conf": portals_conf,
+            "issues": portal_issues,
+        },
+        "issues": issues,
+    }
 
 
 def check_gdm_autologin():
@@ -221,42 +633,159 @@ def inspect_chrome_flags_and_desktop():
     return issues
 
 
-def cmd_status(_args):
-    """Print diagnostic report of GNOME Keyring, prompts, autostart, and Chrome flags."""
-    Secret = load_secret_module()
-    svc = get_secret_service(Secret)
-    default_col = Secret.Collection.for_alias_sync(
-        svc, "default", Secret.CollectionFlags.NONE, None
-    )
-    default_path = default_col.get_object_path() if default_col else None
+def collect_health_report(secret_retries=2, secret_delay=0.15):
+    """Gather structured diagnostics for GNOME Keyring, prompts, systemd env, portals, and browsers."""
+    warnings = []
+    errors = []
 
-    print("=== GNOME Keyring Collections ===")
-    collections = [c for c in svc.get_collections() if not is_session_collection(c)]
-    for col in collections:
-        path = col.get_object_path()
-        label = col.get_label()
-        locked = col.get_locked()
-        items = col.get_items()
-        tag = " [DEFAULT]" if path == default_path else ""
-        print(f"- {label} ({path}){tag}: locked={locked}, items={len(items)}")
-
-    if len(collections) > 1:
-        print(
-            "WARN: Multiple persistent keyrings detected. Consolidate into 'Login' to avoid split secrets or double unlock prompts."
+    secret_report = {
+        "available": False,
+        "default_collection": None,
+        "collections": [],
+        "error": None,
+    }
+    try:
+        Secret = load_secret_module(exit_on_error=False)
+        svc = get_secret_service(Secret, retries=secret_retries, delay=secret_delay)
+        default_col = Secret.Collection.for_alias_sync(
+            svc, "default", Secret.CollectionFlags.NONE, None
         )
+        default_path = default_col.get_object_path() if default_col else None
+        secret_report["available"] = True
+        secret_report["default_collection"] = default_path
+        cols = [c for c in svc.get_collections() if not is_session_collection(c)]
+        for col in cols:
+            path = col.get_object_path()
+            label = col.get_label()
+            locked = bool(col.get_locked())
+            items = col.get_items()
+            is_def = path == default_path
+            secret_report["collections"].append({
+                "label": label,
+                "path": path,
+                "slug": collection_slug(col),
+                "locked": locked,
+                "items_count": len(items),
+                "is_default": is_def,
+            })
+            if is_def and locked:
+                warnings.append(f"Default keyring '{label}' ({path}) is currently locked.")
+        if len(cols) > 1:
+            warnings.append(
+                "Multiple persistent keyrings detected. Consolidate into 'Login' to avoid split secrets or double unlock prompts."
+            )
+    except Exception as exc:
+        secret_report["error"] = str(exc)
+        errors.append(f"Secret service unavailable: {exc}")
 
     kdir = keyrings_dir()
-    print("\n=== Keyring Files (~/.local/share/keyrings) ===")
+    kf_report = {
+        "dir": str(kdir),
+        "exists": kdir.is_dir(),
+        "default_pointer": None,
+        "files": [],
+    }
     if kdir.is_dir():
         def_file = kdir / "default"
         if def_file.is_file():
-            print(f"- default -> {def_file.read_text(encoding='utf-8', errors='replace').strip()!r}")
+            kf_report["default_pointer"] = def_file.read_text(encoding="utf-8", errors="replace").strip()
         for kf in sorted(kdir.glob("*.keyring")):
-            print(f"- {kf.name} ({kf.stat().st_size} bytes)")
+            try:
+                kf_report["files"].append({
+                    "name": kf.name,
+                    "size": kf.stat().st_size,
+                    "sha256": compute_file_sha256(kf),
+                })
+            except OSError:
+                kf_report["files"].append({"name": kf.name, "size": None, "sha256": None})
+
+    prompts = get_stuck_prompts()
+    if prompts:
+        warnings.append(
+            f"{len(prompts)} stuck SystemPrompter D-Bus prompt(s) found. Run 'gnome-keyring-doctor unjam'."
+        )
+
+    autologin = check_gdm_autologin()
+    gdm_report = {
+        "enabled": bool(autologin),
+        "config_path": str(autologin[0]) if autologin else None,
+        "user": autologin[1] if autologin else None,
+    }
+    if autologin:
+        warnings.append(
+            f"GDM auto-login enabled in {autologin[0]} (user={autologin[1]}): "
+            "PAM cannot unlock a passworded keyring automatically."
+        )
+
+    systemd_env_report = inspect_systemd_user_env()
+    warnings.extend(systemd_env_report["issues"])
+
+    autostart_entries = inspect_autostart_files()
+    missing_delay = [str(e) for (e, target, delay) in autostart_entries if target and delay is None]
+    if missing_delay:
+        warnings.append(
+            f"{len(missing_delay)} Chromium/Electron autostart entry(s) missing X-GNOME-Autostart-Delay."
+        )
+
+    chrome_issues = inspect_chrome_flags_and_desktop()
+    warnings.extend(chrome_issues)
+
+    severity = "error" if errors else ("warn" if warnings else "ok")
+    return {
+        "version": VERSION,
+        "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "healthy": severity == "ok",
+        "severity": severity,
+        "errors": errors,
+        "warnings": warnings,
+        "secret_service": secret_report,
+        "keyring_files": kf_report,
+        "stuck_prompts": prompts,
+        "gdm_autologin": gdm_report,
+        "systemd_user_env": systemd_env_report,
+        "autostart": {
+            "entries": [
+                {"path": str(p), "is_chromium_electron": bool(t), "delay": d}
+                for (p, t, d) in autostart_entries
+            ],
+            "missing_delay": missing_delay,
+        },
+        "browser_desktop_issues": chrome_issues,
+    }
+
+
+def cmd_status(args):
+    """Print diagnostic report (text or --json) of GNOME Keyring, prompts, systemd env, portals, and browsers."""
+    report = collect_health_report()
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+        return 0
+
+    print("=== GNOME Keyring Collections ===")
+    sec = report["secret_service"]
+    if not sec["available"]:
+        print(f"- ERROR: {sec['error']}")
+    else:
+        for col in sec["collections"]:
+            tag = " [DEFAULT]" if col["is_default"] else ""
+            print(f"- {col['label']} ({col['path']}){tag}: locked={col['locked']}, items={col['items_count']}")
+        if len(sec["collections"]) > 1:
+            print(
+                "WARN: Multiple persistent keyrings detected. Consolidate into 'Login' to avoid split secrets or double unlock prompts."
+            )
+
+    kf = report["keyring_files"]
+    print("\n=== Keyring Files (~/.local/share/keyrings) ===")
+    if kf["exists"]:
+        if kf["default_pointer"] is not None:
+            print(f"- default -> {kf['default_pointer']!r}")
+        for entry in kf["files"]:
+            sha_short = entry["sha256"][:12] if entry["sha256"] else "unreadable"
+            print(f"- {entry['name']} ({entry['size']} bytes, sha256={sha_short}...)")
     else:
         print("- Directory does not exist yet.")
 
-    prompts = get_stuck_prompts()
+    prompts = report["stuck_prompts"]
     print("\n=== Active D-Bus Prompts (org.freedesktop.secrets) ===")
     if prompts:
         for p in prompts:
@@ -265,29 +794,51 @@ def cmd_status(_args):
     else:
         print("- None (prompt queue clear)")
 
-    autologin = check_gdm_autologin()
-    if autologin:
-        cfg_path, user = autologin
-        print(f"\n=== GDM Auto-Login ===")
+    sd = report["systemd_user_env"]
+    print("\n=== Systemd User Environment & Portal Keyring ===")
+    dbus_info = sd["dbus_session_bus_address"]
+    ssh_info = sd["ssh_auth_sock"]
+    portal_info = sd["xdg_desktop_portal"]
+    print(
+        f"- DBUS_SESSION_BUS_ADDRESS: proc={'set' if dbus_info['process'] else 'unset'}, "
+        f"systemd={'set' if dbus_info['systemd'] else 'unset'}, "
+        f"socket_exists={dbus_info['socket_exists']}"
+    )
+    print(
+        f"- SSH_AUTH_SOCK: proc={'set' if ssh_info['process'] else 'unset'}, "
+        f"systemd={'set' if ssh_info['systemd'] else 'unset'}, "
+        f"socket_exists={ssh_info['socket_exists']}"
+    )
+    print(
+        f"- xdg-desktop-portal: portal={portal_info['portal_service']}, "
+        f"gnome-portal={portal_info['gnome_portal_service']}, "
+        f"keyring-daemon={portal_info['keyring_service']}, "
+        f"secret_portal={portal_info['secret_portal_available']}"
+    )
+    for issue in sd["issues"]:
+        print(f"- WARN: {issue}")
+
+    gdm = report["gdm_autologin"]
+    if gdm["enabled"]:
+        print("\n=== GDM Auto-Login ===")
         print(
-            f"WARN: {cfg_path} has AutomaticLoginEnable=True (user={user}). "
+            f"WARN: {gdm['config_path']} has AutomaticLoginEnable=True (user={gdm['user']}). "
             "PAM cannot unlock a password-protected keyring without a login password; "
             "if 'Login' is passworded, Chromium/Electron apps will block until unlocked."
         )
 
-    autostart = inspect_autostart_files()
-    missing_delay = [e for (e, target, delay) in autostart if target and delay is None]
+    autostart = report["autostart"]
     print("\n=== Autostart Delay Check ===")
-    if not autostart:
+    if not autostart["entries"]:
         print("- No ~/.config/autostart/*.desktop entries found.")
-    elif missing_delay:
-        for entry in missing_delay:
+    elif autostart["missing_delay"]:
+        for entry in autostart["missing_delay"]:
             print(f"- MISSING X-GNOME-Autostart-Delay: {entry}")
         print("WARN: Run 'gnome-keyring-doctor delay-autostart --apply' to prevent boot-time prompt races.")
     else:
         print("- All detected Chromium/Electron autostart entries have X-GNOME-Autostart-Delay configured.")
 
-    chrome_issues = inspect_chrome_flags_and_desktop()
+    chrome_issues = report["browser_desktop_issues"]
     if chrome_issues:
         print("\n=== Browser Desktop/Flags Warnings ===")
         for issue in chrome_issues:
@@ -365,14 +916,16 @@ def cmd_unjam(args):
 
 
 def backup_keyrings_dir():
-    """Create a timestamped backup of ~/.local/share/keyrings."""
+    """Create a timestamped, SHA-256 verified backup of ~/.local/share/keyrings."""
     src = keyrings_dir()
     if not src.is_dir():
-        return None
+        return None, None
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     dst = src.parent / f"keyrings.bak-{stamp}"
-    shutil.copytree(src, dst)
-    return dst
+    if dst.exists():
+        dst = src.parent / f"keyrings.bak-{stamp}-{os.getpid()}"
+    manifest = create_verified_dir_backup(src, dst, restrict_mode=0o700)
+    return dst, manifest
 
 
 def resolve_source_keyring_file(col):
@@ -473,14 +1026,20 @@ def cmd_consolidate(args):
         print(f"  [DELETE STALE] {item.get_label()} ({item.get_object_path()})")
     print(f"  [ALIAS] Set 'default' -> {target_col.get_label()}")
     if args.remove_source and src_keyring_file:
-        print(f"  [REMOVE SOURCE FILE] {src_keyring_file} (after backup & verification)")
+        print(f"  [REMOVE SOURCE FILE] {src_keyring_file} (after SHA-256 verified backup)")
 
     if not args.apply:
         print("\nDry-run only. Re-run with '--apply' to execute.")
         return 0
 
-    backup_path = backup_keyrings_dir()
-    print(f"\nCreated backup: {backup_path}")
+    try:
+        backup_path, manifest = backup_keyrings_dir()
+    except (OSError, BackupVerificationError) as exc:
+        print(f"error: SHA-256 backup verification failed; aborting before modifying keyrings: {exc}", file=sys.stderr)
+        return 1
+
+    if backup_path:
+        print(f"\nCreated SHA-256 verified backup: {backup_path} ({manifest['file_count']} file(s) verified)")
 
     for item, _existing in to_copy:
         label = item.get_label()
@@ -527,6 +1086,14 @@ def cmd_consolidate(args):
         if not backup_path or not backup_path.is_dir():
             print("error: backup directory missing; refusing to remove source keyring file.", file=sys.stderr)
             return 1
+        try:
+            verified_manifest = verify_backup_manifest(backup_path)
+            if src_keyring_file and src_keyring_file.name not in verified_manifest["files"]:
+                raise BackupVerificationError(f"source file '{src_keyring_file.name}' not present in backup manifest")
+        except BackupVerificationError as exc:
+            print(f"error: pre-delete backup verification failed; refusing to delete source: {exc}", file=sys.stderr)
+            return 1
+
         if src_keyring_file and src_keyring_file.is_file():
             src_keyring_file.unlink()
             print(f"Removed source keyring file: {src_keyring_file}")
@@ -571,6 +1138,8 @@ def insert_autostart_delay(text, delay):
             return "".join(lines)
 
     insert_at = entry_end_idx if entry_end_idx is not None else len(lines)
+    while insert_at > 0 and lines[insert_at - 1].strip() == "":
+        insert_at -= 1
     if insert_at > 0 and not lines[insert_at - 1].endswith("\n"):
         lines[insert_at - 1] += "\n"
     lines.insert(insert_at, f"X-GNOME-Autostart-Delay={delay}\n")
@@ -579,11 +1148,16 @@ def insert_autostart_delay(text, delay):
 
 def cmd_delay_autostart(args):
     """Add X-GNOME-Autostart-Delay to Chromium/Electron autostart .desktop files."""
+    if args.delay < 0:
+        print("error: --delay must be >= 0", file=sys.stderr)
+        return 2
     entries = inspect_autostart_files()
     if not entries:
         print("No ~/.config/autostart/*.desktop entries found.")
         return 0
 
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_root = None
     changed = 0
     for path, is_target, current_delay in entries:
         if not args.all and not is_target:
@@ -595,10 +1169,21 @@ def cmd_delay_autostart(args):
         if not args.apply:
             print(f"[DRY-RUN] Would set X-GNOME-Autostart-Delay={args.delay} in {path}")
             continue
+        if backup_root is None:
+            backup_base = Path.home() / ".local" / "share" / "gnome-keyring-doctor" / "backups"
+            backup_root = _unique_backup_dir(backup_base, stamp) / "autostart"
+        try:
+            bak_info = create_verified_file_backup(path, backup_root / path.name)
+        except (OSError, BackupVerificationError) as exc:
+            print(f"error: SHA-256 backup verification failed for {path}; aborting: {exc}", file=sys.stderr)
+            return 1
         text = path.read_text(encoding="utf-8", errors="replace")
         updated = insert_autostart_delay(text, args.delay)
-        path.write_text(updated, encoding="utf-8")
-        print(f"[UPDATED] {path}: X-GNOME-Autostart-Delay={args.delay}")
+        atomic_write_text(path, updated)
+        print(
+            f"[UPDATED] {path}: X-GNOME-Autostart-Delay={args.delay} "
+            f"(verified backup: {bak_info['backup']} sha256={bak_info['sha256'][:12]}...)"
+        )
 
     if changed == 0:
         print("No matching autostart entries needed changes.")
@@ -608,7 +1193,7 @@ def cmd_delay_autostart(args):
 
 
 def cmd_backup_sessions(args):
-    """Back up Chromium/Chrome/Brave/Vivaldi Sessions/ directories before rotation."""
+    """Back up Chromium/Chrome/Brave/Vivaldi Sessions/ directories with SHA-256 verification."""
     cfg_root = Path.home() / ".config"
     browser_dirs = [
         cfg_root / "google-chrome",
@@ -633,8 +1218,15 @@ def cmd_backup_sessions(args):
             if backup_dir.exists():
                 print(f"[SKIP] Backup already exists: {backup_dir}")
             else:
-                shutil.copytree(sessions_dir, backup_dir)
-                print(f"[BACKED UP] {sessions_dir} -> {backup_dir}")
+                try:
+                    manifest = create_verified_dir_backup(sessions_dir, backup_dir)
+                except (OSError, BackupVerificationError) as exc:
+                    print(f"error: SHA-256 verification failed for {sessions_dir}: {exc}", file=sys.stderr)
+                    return 1
+                print(
+                    f"[BACKED UP & VERIFIED] {sessions_dir} -> {backup_dir} "
+                    f"({manifest['file_count']} file(s) SHA-256 matched)"
+                )
             for f in files:
                 if f.name.startswith("Session_") or f.name.startswith("Tabs_"):
                     st = f.stat()
@@ -758,14 +1350,20 @@ def cmd_fix_chrome_desktop(args):
             continue
 
         if backup_root is None:
-            backup_root = Path.home() / ".local" / "share" / "gnome-keyring-doctor" / "backups" / stamp
+            backup_base = Path.home() / ".local" / "share" / "gnome-keyring-doctor" / "backups"
+            backup_root = _unique_backup_dir(backup_base, stamp)
         bak_dir = backup_root / parent_tag
-        bak_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(dfile, bak_dir / dfile.name)
-        dfile.write_text(updated, encoding="utf-8")
+        try:
+            bak_info = create_verified_file_backup(dfile, bak_dir / dfile.name)
+        except (OSError, BackupVerificationError) as exc:
+            print(f"error: SHA-256 backup verification failed for {dfile}; aborting: {exc}", file=sys.stderr)
+            return 1
+        atomic_write_text(dfile, updated)
         if parent_tag == "applications":
             modified_apps_dir = True
-        print(f"[UPDATED] {dfile} (backup: {bak_dir / dfile.name}):")
+        print(
+            f"[UPDATED] {dfile} (verified backup: {bak_info['backup']} sha256={bak_info['sha256'][:12]}...):"
+        )
         for c in changes:
             print(f"    - {c}")
 
@@ -783,11 +1381,17 @@ def cmd_fix_chrome_desktop(args):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="gnome-keyring-doctor",
-        description="Diagnose and fix GNOME Keyring prompt deadlocks, duplicate keyrings, and Chromium/Brave lockups.",
+        description="Diagnose and fix GNOME Keyring prompt deadlocks, duplicate keyrings, systemd/portal env drift, and Chromium/Brave lockups.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON health report (status)")
     sub = parser.add_subparsers(dest="command")
 
-    p_status = sub.add_parser("status", help="Inspect keyrings, D-Bus prompts, autostart delays, and Chrome flags (default)")
+    p_status = sub.add_parser(
+        "status",
+        help="Inspect keyrings, D-Bus prompts, systemd user env, portals, autostart delays, and Chrome flags (default)",
+    )
+    p_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON health report")
     p_status.set_defaults(func=cmd_status)
 
     p_unjam = sub.add_parser("unjam", help="Dismiss stuck org.freedesktop.secrets prompts, restart daemon, and prompt unlock")
@@ -800,7 +1404,7 @@ def build_parser():
     p_cons.add_argument("--source", help="Source collection slug, path, or label (auto-detects non-target collection)")
     p_cons.add_argument("--target", default="login", help="Target collection slug, path, or label (default: login)")
     p_cons.add_argument("--apply", action="store_true", help="Execute migration (without this flag, only prints plan)")
-    p_cons.add_argument("--remove-source", action="store_true", help="Remove source .keyring file after backup and verification")
+    p_cons.add_argument("--remove-source", action="store_true", help="Remove source .keyring file after SHA-256 backup verification")
     p_cons.add_argument("--restart-daemon", action="store_true", help="Restart gnome-keyring-daemon.service after migration")
     p_cons.add_argument("--force-overwrite", action="store_true", help="Overwrite target items even if target is newer or equal")
     p_cons.set_defaults(func=cmd_consolidate)
@@ -811,7 +1415,7 @@ def build_parser():
     p_delay.add_argument("--apply", action="store_true", help="Write changes to disk (dry-run by default)")
     p_delay.set_defaults(func=cmd_delay_autostart)
 
-    p_bak = sub.add_parser("backup-sessions", help="Back up Chrome/Chromium/Brave/Vivaldi Sessions/ directories")
+    p_bak = sub.add_parser("backup-sessions", help="Back up Chrome/Chromium/Brave/Vivaldi Sessions/ directories with SHA-256 verification")
     p_bak.add_argument("--out-suffix", help="Custom suffix for Sessions.bak-<suffix> (default: timestamp)")
     p_bak.set_defaults(func=cmd_backup_sessions)
 
